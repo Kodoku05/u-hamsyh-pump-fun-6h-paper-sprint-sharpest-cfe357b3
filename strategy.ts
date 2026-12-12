@@ -1,16 +1,35 @@
 import type { BotState, Batch, OrderInput } from './vendor/makefun-bot.ts';
 
 export const DEFAULT_PARAMS = {
-  age: 5, minAge: 0, minReserve: 1.1, maxReserve: 25,
-  maxCreatorBuy: 2.5, maxBuyers: 4, minBuyers: 0,
-  stake: 0.10, minOrder: 0.011, take: 0.20, stop: 0.12,
-  hold: 12, trail: 0.10, arm: 0.10, slip: 1800,
+  "mode": 1,
+  "lookback": 2500,
+  "dipMin": 0.25,
+  "dipMax": 0.4,
+  "flowCount": 6,
+  "minBuys": 3,
+  "minNet": 0,
+  "age": 100000,
+  "minAge": 50,
+  "minReserve": 20,
+  "maxReserve": 65,
+  "maxCreatorBuy": 2.5,
+  "maxBuyers": 4,
+  "minBuyers": 0,
+  "stake": 0.15,
+  "minOrder": 0.011,
+  "take": 0.2,
+  "stop": 0.12,
+  "hold": 600,
+  "trail": 0.1,
+  "arm": 0.1,
+  "slip": 1800
 };
 type Params = typeof DEFAULT_PARAMS;
 type Launch = { born: number; creator: string; own: number; buyers: Set<string>; bought: number; sold: number; dumped: boolean; used: boolean };
 
 /** A single modest position per launch; all decisions use only the delivered prefix. */
 export function createStrategy(p: Params = DEFAULT_PARAMS) {
+  const tapes = new Map<string, {slot:number; price:number; buy:boolean; sol:number}[]>();
   const launches = new Map<string, Launch>();
   const held = new Map<string, { opened: number; peak: number; exit: boolean }>();
   let capital = 10;
@@ -23,6 +42,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         const c = launches.get(e.mint);
         if (!c) continue;
         if (e.event === 'TradeEvent') {
+          const tape = tapes.get(e.mint) ?? [];
+          tape.push({slot:e.slot, price:Number(e.virtual_quote_reserves)/Number(e.virtual_token_reserves), buy:e.is_buy, sol:Number(e.sol_amount)/1e9});
+          while (tape.length > 500 || (tape.length > 1 && tape[0].slot < e.slot - p.lookback)) tape.shift();
+          tapes.set(e.mint,tape);
           const q = Number(e.sol_amount) / 1e9;
           if (e.is_buy) {
             c.bought += q;
@@ -53,7 +76,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         const value = gross * 0.9875 / 1e9 - tx;
         const cost = Number(pos.cost_lamports) / 1e9 + tx;
         h.peak = Math.max(h.peak, value);
-        if (value >= cost * (1 + p.take) || value <= cost * (1 - p.stop) || batch.slot - h.opened >= p.hold || launches.get(mint)?.dumped || (h.peak >= cost * (1 + p.arm) && value < h.peak * (1 - p.trail))) h.exit = true;
+        if (value >= cost * (1 + p.take) || value <= cost * (1 - p.stop) || batch.slot - h.opened >= p.hold || (p.mode === 0 && launches.get(mint)?.dumped) || (h.peak >= cost * (1 + p.arm) && value < h.peak * (1 - p.trail))) h.exit = true;
         if (h.exit) out.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10000 });
       }
       let room = state.hello.caps.max_open_positions - state.committedPositionCount();
@@ -66,7 +89,18 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         const age = batch.slot - c.born;
         const curve = state.curves.get(mint)!;
         const reserve = Number(curve.real_quote_reserves) / 1e9;
-        if (c.used || age < p.minAge || age > p.age || curve.complete || c.dumped || c.own > p.maxCreatorBuy || c.buyers.size > p.maxBuyers || c.buyers.size < p.minBuyers || c.sold > c.bought * 0.25 || reserve < p.minReserve || reserve > p.maxReserve) continue;
+        if (p.mode === 0 && (c.used || age < p.minAge || age > p.age || curve.complete || c.dumped || c.own > p.maxCreatorBuy || c.buyers.size > p.maxBuyers || c.buyers.size < p.minBuyers || c.sold > c.bought * 0.25 || reserve < p.minReserve || reserve > p.maxReserve)) continue;
+        if (p.mode === 1) {
+          if (state.positions.has(mint) || pending.has(mint) || curve.complete || reserve < p.minReserve || reserve > p.maxReserve || age < p.minAge) continue;
+          if (c.used) continue;
+          const tape=tapes.get(mint)!;
+          if(tape.length < p.flowCount) continue;
+          const recent=tape.slice(-p.flowCount);
+          const high=Math.max(...tape.map(t=>t.price));
+          const last=tape[tape.length-1];
+          const dip=1-last.price/high;
+          if(dip < p.dipMin || dip > p.dipMax || !last.buy || recent.filter(t=>t.buy).length < p.minBuys || recent.reduce((s,t)=>s+(t.buy?t.sol:-t.sol),0)<p.minNet) continue;
+        }
         const amount = BigInt(Math.floor(Math.min(p.stake * 1e9, Number(state.maxBuyLamports(mint)) * 0.97)));
         if (amount < BigInt(Math.floor(p.minOrder * 1e9)) || cash < amount + state.txFeeLamports() * 3n) continue;
         out.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: p.slip });
